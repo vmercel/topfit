@@ -150,13 +150,22 @@ const {
   readSession,
   newSession,
 } = require("../src/lib/interview/session.ts");
-const { recordAnswer, buildReport, weightedScore } = require("../src/lib/interview/engine.ts");
+const {
+  recordAnswer,
+  buildReport,
+  weightedScore,
+} = require("../src/lib/interview/engine.ts");
 const {
   deliveryMetrics,
   scoreFluency,
   statsFromFrames,
   textMetrics,
 } = require("../src/lib/interview/delivery.ts");
+const {
+  Endpointer,
+  looksIncomplete,
+  mergeAudio,
+} = require("../src/lib/interview/live.ts");
 const { LEVELS, LEVEL_CONFIG } = require("../src/lib/interview/levels.ts");
 const {
   FeedbackSchema,
@@ -507,8 +516,16 @@ function startForm() {
   const rep0 = spokenFinish.body.report;
   check(rep0.level, "advanced");
   check(rep0.bar, 80);
-  check(typeof rep0.evaluations[0].fluency, "number", "Spoken answers get a fluency score");
-  check(rep0.evaluations[0].delivery.fillerCount >= 3, true, "Fillers counted on the server");
+  check(
+    typeof rep0.evaluations[0].fluency,
+    "number",
+    "Spoken answers get a fluency score",
+  );
+  check(
+    rep0.evaluations[0].delivery.fillerCount >= 3,
+    true,
+    "Fillers counted on the server",
+  );
   check(rep0.evaluations[0].keyElements.length, 2);
   check(
     rep0.evaluations[0].sampleAnswer.map((x) => x.text).join("").length > 20,
@@ -526,7 +543,15 @@ function startForm() {
     true,
     "Same answers score higher at Normal than at Advanced",
   );
-  check((await post("regrade", { token: spokenFinish.body.regradeToken, level: "x" })).status, 400);
+  check(
+    (
+      await post("regrade", {
+        token: spokenFinish.body.regradeToken,
+        level: "x",
+      })
+    ).status,
+    400,
+  );
   check((await post("regrade", { token: "bad", level: "normal" })).status, 400);
   check(
     captured.at(-1).messages[0].content.includes("NORMAL level calibration"),
@@ -537,7 +562,10 @@ function startForm() {
   check(mm.spoken, true);
   check(mm.measuredDelivery.words > 30, true);
   // Typed answers: fluency is not measured and does not drag the score down.
-  const typedSession = recordAnswer(session, "I measured the change with a benchmark and documented the result.");
+  const typedSession = recordAnswer(
+    session,
+    "I measured the change with a benchmark and documented the result.",
+  );
   const typedRep = buildReport(typedSession, assessment, false, "medium");
   check(typedRep.evaluations[0].fluency, null);
   check(typedRep.dimensions.find((d) => d.name === "fluency").score, null);
@@ -545,18 +573,57 @@ function startForm() {
   const m = deliveryMetrics(spoken, audio);
   const f = {};
   for (const l of LEVELS) f[l] = scoreFluency(m, l).score;
-  check(f.normal >= f.medium && f.medium >= f.advanced, true, "Stricter levels never score fluency higher");
-  check(f.normal > f.advanced, true, "Levels change the fluency verdict for the same recording");
-  check(scoreFluency(m, "medium").score, f.medium, "Fluency scoring is repeatable");
+  check(
+    f.normal >= f.medium && f.medium >= f.advanced,
+    true,
+    "Stricter levels never score fluency higher",
+  );
+  check(
+    f.normal > f.advanced,
+    true,
+    "Levels change the fluency verdict for the same recording",
+  );
+  check(
+    scoreFluency(m, "medium").score,
+    f.medium,
+    "Fluency scoring is repeatable",
+  );
   const clean = deliveryMetrics(
     "I led the migration. We moved the nightly batch to incremental loads, which cut the run time and let the team ship each morning. I wrote the validation checks and the rollback steps.",
-    { durationSec: 11, speakingSec: 10, pauseCount: 0, longPauseCount: 0, longestPauseSec: 0 },
+    {
+      durationSec: 11,
+      speakingSec: 10,
+      pauseCount: 0,
+      longPauseCount: 0,
+      longestPauseSec: 0,
+    },
   );
-  check(scoreFluency(clean, "advanced").score >= 4, true, "A clean answer scores well even at Advanced");
-  check(scoreFluency(deliveryMetrics("Short.", { durationSec: 3, speakingSec: 2, pauseCount: 0, longPauseCount: 0, longestPauseSec: 0 }), "normal").score, null, "Too little speech is not scored");
+  check(
+    scoreFluency(clean, "advanced").score >= 4,
+    true,
+    "A clean answer scores well even at Advanced",
+  );
+  check(
+    scoreFluency(
+      deliveryMetrics("Short.", {
+        durationSec: 3,
+        speakingSec: 2,
+        pauseCount: 0,
+        longPauseCount: 0,
+        longestPauseSec: 0,
+      }),
+      "normal",
+    ).score,
+    null,
+    "Too little speech is not scored",
+  );
   check(textMetrics("um um so uh like the the plan").fillerCount >= 3, true);
   check(textMetrics("the the plan").repeatCount, 1);
-  check(textMetrics("and uh I I profiled it").repeatCount, 1, "Repeated I counts as a restart");
+  check(
+    textMetrics("and uh I I profiled it").repeatCount,
+    1,
+    "Repeated I counts as a restart",
+  );
   // Pause statistics from frame energies: 1 s speech, 2 s silence, 1 s speech.
   const frames = [
     ...Array(20).fill(0.1),
@@ -568,9 +635,107 @@ function startForm() {
   check(ps.longestPauseSec, 2);
   check(Math.round(ps.speakingSec), 2);
   // Level weights favour different dimensions; scores stay within 0-100.
-  const flat = { relevance: 5, accuracy: 3, depth: 3, evidence: 3, organization: 5, articulation: 5, fluency: null };
+  const flat = {
+    relevance: 5,
+    accuracy: 3,
+    depth: 3,
+    evidence: 3,
+    organization: 5,
+    articulation: 5,
+    fluency: null,
+  };
   check(weightedScore(flat, "normal") > weightedScore(flat, "advanced"), true);
-  check(LEVELS.every((l) => LEVEL_CONFIG[l].bar > 0 && LEVEL_CONFIG[l].bar <= 100), true);
+  check(
+    LEVELS.every((l) => LEVEL_CONFIG[l].bar > 0 && LEVEL_CONFIG[l].bar <= 100),
+    true,
+  );
+  // ---- Hands-free end-of-speech detection ----
+  const run = (plan) => {
+    const ep = new Endpointer();
+    let t = 0;
+    for (const [ms, rms] of plan) {
+      for (let i = 0; i < ms / 50; i++) {
+        t += 50;
+        if (ep.update(rms, t) === "ended") return { ended: true, at: t };
+      }
+    }
+    return { ended: false, at: t, heard: ep.heardSpeech };
+  };
+  // 0.6 s room noise, 4 s speech with a 0.8 s thinking pause, then silence.
+  const talk = run([
+    [600, 0.003],
+    [2000, 0.08],
+    [800, 0.003],
+    [2000, 0.08],
+    [3000, 0.003],
+  ]);
+  check(talk.ended, true, "Detects the end of an answer");
+  check(
+    talk.at > 5400 && talk.at < 7600,
+    true,
+    "Ends about 1.5 s after the last word, not during a short pause",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [800, 0.003],
+      [800, 0.08],
+      [1000, 0.003],
+    ]).ended,
+    false,
+    "Short pause mid-answer does not end it",
+  );
+  check(
+    run([
+      [600, 0.02],
+      [20000, 0.02],
+    ]).heard,
+    false,
+    "Steady background noise is not speech",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [200, 0.08],
+      [4000, 0.003],
+    ]).ended,
+    false,
+    "A cough or click shorter than the minimum is ignored",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [30000, 0.003],
+    ]).ended,
+    false,
+    "Silence alone never ends the turn",
+  );
+  check(looksIncomplete("I built the pipeline and"), true);
+  check(looksIncomplete("We chose Kafka because,"), true);
+  check(looksIncomplete("I reduced the run time by half."), false);
+  check(looksIncomplete("So that was the result"), false);
+  const merged = mergeAudio(
+    {
+      durationSec: 10,
+      speakingSec: 8,
+      pauseCount: 1,
+      longPauseCount: 0,
+      longestPauseSec: 0.9,
+    },
+    {
+      durationSec: 6,
+      speakingSec: 5,
+      pauseCount: 0,
+      longPauseCount: 0,
+      longestPauseSec: 0,
+    },
+  );
+  check(
+    merged.longPauseCount,
+    1,
+    "A pause between two segments counts as a long pause",
+  );
+  check(merged.durationSec, 17.5);
   unavailable = true;
   const failure = await post("start", startForm());
   check(failure.status, 502);
