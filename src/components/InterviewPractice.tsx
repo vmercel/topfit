@@ -24,6 +24,12 @@ import { useRouter } from "next/navigation";
 import { useInterviewFeedback } from "./InterviewFeedbackProvider";
 import { STAGES } from "@/lib/types";
 import type { InterviewView } from "@/lib/interview/contracts";
+import { LEVELS, LEVEL_CONFIG, type Level } from "@/lib/interview/levels";
+import {
+  analyzeAudio,
+  wordsOf,
+  type AudioStats,
+} from "@/lib/interview/delivery";
 import "./interview-practice.css";
 
 type SavedResume = {
@@ -63,6 +69,7 @@ function InterviewPractice() {
   const [job, setJob] = useState("");
   const [stage, setStage] = useState("technical");
   const [count, setCount] = useState(3);
+  const [level, setLevel] = useState<Level>("normal");
   const [consent, setConsent] = useState(false);
   const [session, setSession] = useState<InterviewView | null>(null);
   const [draft, setDraft] = useState("");
@@ -85,6 +92,9 @@ function InterviewPractice() {
   const finishRecording = useRef<((blob: Blob | null) => void) | null>(null);
   const recordingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const recordedBlob = useRef<Blob | null>(null);
+  // Pause and pace numbers measured from the recording that produced the current draft.
+  const audioStats = useRef<AudioStats | null>(null);
+  const transcriptWords = useRef(0);
   const currentClip = useRef("");
   const speech = useRef<HTMLAudioElement | null>(null);
   const speechAbort = useRef<AbortController | null>(null);
@@ -232,6 +242,8 @@ function InterviewPractice() {
   }
   function clearClip() {
     recordedBlob.current = null;
+    audioStats.current = null;
+    transcriptWords.current = 0;
     if (currentClip.current) URL.revokeObjectURL(currentClip.current);
     currentClip.current = "";
     setClipUrl("");
@@ -294,6 +306,7 @@ function InterviewPractice() {
       form.set("job", job);
       form.set("stage", stage);
       form.set("count", String(count));
+      form.set("level", level);
       form.set("durationMinutes", String(duration));
       if (resumeMode === "saved") form.set("resumeId", resumeId);
       if (resumeMode === "paste") form.set("resumeText", resumeText);
@@ -373,6 +386,8 @@ function InterviewPractice() {
             form.set("audio", blob, `answer.${extension}`);
             const transcript = await api("/api/interview/transcribe", form);
             finalAnswer = transcript.text;
+            audioStats.current = await analyzeAudio(blob);
+            transcriptWords.current = wordsOf(finalAnswer).length;
             setDraft(finalAnswer);
           }
         } else stopMedia();
@@ -381,11 +396,16 @@ function InterviewPractice() {
         token: session.token,
         action,
         answer: action === "skip" ? "" : finalAnswer,
+        audio:
+          action !== "skip" && audioStats.current
+            ? audioStats.current
+            : undefined,
       });
       if (!mounted.current) return;
       if (data.report) {
         setResult({
           report: data.report,
+          regradeToken: data.regradeToken ?? null,
           role,
           reason:
             session.endsAt && Date.now() >= session.endsAt
@@ -458,7 +478,10 @@ function InterviewPractice() {
         mime === "audio/mp4" ? "mp4" : mime === "audio/ogg" ? "ogg" : "webm";
       form.set("audio", blob, `answer.${extension}`);
       const data = await api("/api/interview/transcribe", form);
+      const stats = await analyzeAudio(blob);
       if (mounted.current) {
+        audioStats.current = stats;
+        transcriptWords.current = wordsOf(data.text).length;
         setDraft(data.text);
         setNotice("Review and correct the transcript, then send your answer.");
       }
@@ -667,6 +690,34 @@ function InterviewPractice() {
                 </select>
               </label>
             </div>
+            <fieldset className="iv-level">
+              <legend className="iv-label">Grading level</legend>
+              <div role="radiogroup" aria-label="Grading level">
+                {LEVELS.map((id) => (
+                  <label
+                    key={id}
+                    className={level === id ? "is-active" : ""}
+                    data-level={id}
+                  >
+                    <input
+                      type="radio"
+                      name="iv-level"
+                      value={id}
+                      checked={level === id}
+                      onChange={() => setLevel(id)}
+                    />
+                    <strong>{LEVEL_CONFIG[id].label}</strong>
+                    <small>{LEVEL_CONFIG[id].tagline}</small>
+                    <em>Pass mark {LEVEL_CONFIG[id].bar}/100</em>
+                  </label>
+                ))}
+              </div>
+              <small>
+                The level sets how hard the questions are, how strictly answers
+                are graded, and the pace, filler and pause limits for fluency.
+                You can regrade the same answers at another level afterwards.
+              </small>
+            </fieldset>
             <label className="iv-duration-label">
               Interview duration
               <select
@@ -781,6 +832,9 @@ function InterviewPractice() {
                 I understand this is an AI interviewer. My resume, submitted
                 answers and recorded audio answers are processed by TopFit and
                 OpenAI to run this practice. My camera video stays on my device.
+                Speaking pace, filler words and pauses are measured from your
+                audio recording in your browser; only the transcript and these
+                numbers are sent.
               </span>
             </label>
             {error && (
@@ -1101,7 +1155,17 @@ function InterviewPractice() {
             !!session.questionsComplete ||
             remaining === 0
           }
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            // A heavily rewritten transcript no longer matches the recording, so drop its delivery numbers.
+            const base = transcriptWords.current;
+            if (
+              audioStats.current &&
+              base &&
+              Math.abs(wordsOf(e.target.value).length - base) / base > 0.25
+            )
+              audioStats.current = null;
+          }}
           placeholder="Start recording, or type your answer here. Describe what you did, why you chose that approach, and what happened."
         />
         {clipUrl && (
