@@ -36,6 +36,9 @@ export async function POST(req: NextRequest) {
         model:
           process.env.INTERVIEW_TRANSCRIPTION_MODEL || "gpt-4o-mini-transcribe",
         response_format: "json",
+        // Keep spoken fillers and false starts in the text so fluency can be measured.
+        prompt:
+          "Transcribe verbatim, including filler words such as um, uh, er, you know and I mean, and repeated words or false starts.",
       },
       { signal: req.signal },
     );
