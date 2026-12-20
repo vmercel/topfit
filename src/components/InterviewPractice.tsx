@@ -6,6 +6,7 @@ import {
   FileText,
   LoaderCircle,
   Mic,
+  MicOff,
   Play,
   Send,
   Square,
@@ -24,6 +25,13 @@ import { useRouter } from "next/navigation";
 import { useInterviewFeedback } from "./InterviewFeedbackProvider";
 import { STAGES } from "@/lib/types";
 import type { InterviewView } from "@/lib/interview/contracts";
+import { LEVELS, LEVEL_CONFIG, type Level } from "@/lib/interview/levels";
+import {
+  analyzeAudio,
+  wordsOf,
+  type AudioStats,
+} from "@/lib/interview/delivery";
+import { Endpointer, looksIncomplete, mergeAudio } from "@/lib/interview/live";
 import "./interview-practice.css";
 
 type SavedResume = {
@@ -63,6 +71,16 @@ function InterviewPractice() {
   const [job, setJob] = useState("");
   const [stage, setStage] = useState("technical");
   const [count, setCount] = useState(3);
+  const [level, setLevel] = useState<Level>("normal");
+  // Hands-free: the room listens, detects the end of each answer and sends it on its own.
+  const [live, setLive] = useState(true);
+  const [listen, setListen] = useState<"waiting" | "hearing">("waiting");
+  const [micLevel, setMicLevel] = useState(0);
+  const liveRef = useRef(true);
+  const pendingAudio = useRef<AudioStats | null>(null);
+  const continuations = useRef(0);
+  const heardSpeech = useRef(false);
+  const starting = useRef(false);
   const [consent, setConsent] = useState(false);
   const [session, setSession] = useState<InterviewView | null>(null);
   const [draft, setDraft] = useState("");
@@ -85,6 +103,9 @@ function InterviewPractice() {
   const finishRecording = useRef<((blob: Blob | null) => void) | null>(null);
   const recordingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const recordedBlob = useRef<Blob | null>(null);
+  // Pause and pace numbers measured from the recording that produced the current draft.
+  const audioStats = useRef<AudioStats | null>(null);
+  const transcriptWords = useRef(0);
   const currentClip = useRef("");
   const speech = useRef<HTMLAudioElement | null>(null);
   const speechAbort = useRef<AbortController | null>(null);
@@ -230,8 +251,19 @@ function InterviewPractice() {
         requestController.current = null;
     }
   }
+  const pendingTextRef = useRef("");
+  function pendingText() {
+    return pendingTextRef.current;
+  }
+  function resetLive() {
+    pendingTextRef.current = "";
+    pendingAudio.current = null;
+    continuations.current = 0;
+  }
   function clearClip() {
     recordedBlob.current = null;
+    audioStats.current = null;
+    transcriptWords.current = 0;
     if (currentClip.current) URL.revokeObjectURL(currentClip.current);
     currentClip.current = "";
     setClipUrl("");
@@ -294,6 +326,7 @@ function InterviewPractice() {
       form.set("job", job);
       form.set("stage", stage);
       form.set("count", String(count));
+      form.set("level", level);
       form.set("durationMinutes", String(duration));
       if (resumeMode === "saved") form.set("resumeId", resumeId);
       if (resumeMode === "paste") form.set("resumeText", resumeText);
@@ -310,6 +343,7 @@ function InterviewPractice() {
         endingRef.current = false;
         setVoice("loading");
         setDraft("");
+        resetLive();
       }
     } catch (e) {
       if (mounted.current)
@@ -323,6 +357,7 @@ function InterviewPractice() {
   async function send(
     action: "answer" | "skip" | "finish",
     reason: "time" | "manual" = "manual",
+    spoken?: { answer: string; audio: AudioStats | null },
   ) {
     if (!session || busy || endingRef.current) return;
     const requestedAt = Date.now();
@@ -342,10 +377,27 @@ function InterviewPractice() {
         : "Preparing the next question",
     );
     try {
-      let finalAnswer = draft;
+      let finalAnswer = spoken ? spoken.answer : draft;
+      let finalAudio = spoken ? spoken.audio : audioStats.current;
       if (action === "finish") {
         // Flush an active recording before closing the devices so the last answer is included.
-        if (recorder.current?.state === "recording") {
+        if (
+          recorder.current?.state === "recording" &&
+          liveRef.current &&
+          !heardSpeech.current
+        ) {
+          // Hands-free and nothing new was said: keep what was already captured.
+          const rec = recorder.current;
+          const done = new Promise<void>((resolve) => {
+            finishRecording.current = () => {
+              finishRecording.current = null;
+              resolve();
+            };
+          });
+          rec.stop();
+          await done;
+          stopMedia();
+        } else if (recorder.current?.state === "recording") {
           const rec = recorder.current;
           const blob = await new Promise<Blob | null>((resolve) => {
             const timeout = setTimeout(() => {
@@ -372,7 +424,15 @@ function InterviewPractice() {
                   : "webm";
             form.set("audio", blob, `answer.${extension}`);
             const transcript = await api("/api/interview/transcribe", form);
-            finalAnswer = transcript.text;
+            const stats = await analyzeAudio(blob);
+            finalAnswer = [pendingText(), transcript.text]
+              .filter(Boolean)
+              .join(" ");
+            finalAudio = pendingAudio.current
+              ? mergeAudio(pendingAudio.current, stats)
+              : stats;
+            audioStats.current = finalAudio;
+            transcriptWords.current = wordsOf(finalAnswer).length;
             setDraft(finalAnswer);
           }
         } else stopMedia();
@@ -381,11 +441,13 @@ function InterviewPractice() {
         token: session.token,
         action,
         answer: action === "skip" ? "" : finalAnswer,
+        audio: action !== "skip" && finalAudio ? finalAudio : undefined,
       });
       if (!mounted.current) return;
       if (data.report) {
         setResult({
           report: data.report,
+          regradeToken: data.regradeToken ?? null,
           role,
           reason:
             session.endsAt && Date.now() >= session.endsAt
@@ -415,6 +477,7 @@ function InterviewPractice() {
       }
       setDraft("");
       clearClip();
+      resetLive();
       setSeconds(0);
     } catch (e) {
       endingRef.current = false;
@@ -458,7 +521,30 @@ function InterviewPractice() {
         mime === "audio/mp4" ? "mp4" : mime === "audio/ogg" ? "ogg" : "webm";
       form.set("audio", blob, `answer.${extension}`);
       const data = await api("/api/interview/transcribe", form);
+      const stats = await analyzeAudio(blob);
+      if (liveRef.current && mounted.current) {
+        const heard = String(data.text || "").trim();
+        // Too short to be an answer (breath, cough, "hm"): keep listening.
+        if (wordsOf(heard).length < 2) return;
+        const text = [pendingTextRef.current, heard].filter(Boolean).join(" ");
+        const audio = mergeAudio(pendingAudio.current, stats);
+        audioStats.current = audio;
+        transcriptWords.current = wordsOf(text).length;
+        setDraft(text);
+        // Sentence not finished (ends in "and", "because", a comma...): wait for the rest, at most twice.
+        if (looksIncomplete(text) && continuations.current < 2) {
+          continuations.current++;
+          pendingTextRef.current = text;
+          pendingAudio.current = audio;
+          return;
+        }
+        setBusy("");
+        await send("answer", "manual", { answer: text, audio });
+        return;
+      }
       if (mounted.current) {
+        audioStats.current = stats;
+        transcriptWords.current = wordsOf(data.text).length;
         setDraft(data.text);
         setNotice("Review and correct the transcript, then send your answer.");
       }
@@ -481,6 +567,7 @@ function InterviewPractice() {
     setError("");
     setNotice("");
     if (
+      !liveRef.current &&
       draft.trim() &&
       !window.confirm(
         "Recording a new answer will replace the current draft transcript. Continue?",
@@ -514,6 +601,7 @@ function InterviewPractice() {
       }
       microphone.current = stream;
       clearClip();
+      heardSpeech.current = false;
       const chunks: BlobPart[] = [];
       const rec = new MediaRecorder(stream, {
         mimeType: mime,
@@ -523,7 +611,46 @@ function InterviewPractice() {
       rec.ondataavailable = (event) => {
         if (event.data.size) chunks.push(event.data);
       };
+      // Hands-free: watch loudness and stop the recording when the answer ends.
+      let monitor: ReturnType<typeof setInterval> | null = null;
+      let audioCtx: AudioContext | null = null;
+      if (liveRef.current) {
+        try {
+          const Ctx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          audioCtx = new Ctx();
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 1024;
+          audioCtx.createMediaStreamSource(stream).connect(analyser);
+          const buf = new Float32Array(analyser.fftSize);
+          const ep = new Endpointer();
+          let tick = 0;
+          monitor = setInterval(() => {
+            analyser.getFloatTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+            const rms = Math.sqrt(sum / buf.length);
+            const state = ep.update(rms, Date.now());
+            heardSpeech.current = ep.heardSpeech;
+            if (++tick % 2 === 0) {
+              setMicLevel(Math.min(1, rms * 8));
+              setListen(state === "hearing" ? "hearing" : "waiting");
+            }
+            if (state === "ended" && rec.state === "recording") rec.stop();
+          }, 50);
+        } catch {
+          // No audio analysis available: fall back to the manual Stop button.
+        }
+      }
+      const stopMonitor = () => {
+        if (monitor) clearInterval(monitor);
+        if (audioCtx) void audioCtx.close();
+        setMicLevel(0);
+      };
       rec.onstop = () => {
+        stopMonitor();
         stream.getTracks().forEach((t) => t.stop());
         microphone.current = null;
         if (recordingTimer.current) clearInterval(recordingTimer.current);
@@ -534,6 +661,15 @@ function InterviewPractice() {
         }
         if (!mounted.current || generation !== mediaGeneration.current) return;
         setRecording(false);
+        // Hands-free and nobody spoke (90 s cap reached): just start listening again.
+        if (liveRef.current && !heardSpeech.current) {
+          if (pendingTextRef.current)
+            void send("answer", "manual", {
+              answer: pendingTextRef.current,
+              audio: pendingAudio.current,
+            });
+          return;
+        }
         recordedBlob.current = blob;
         currentClip.current = URL.createObjectURL(blob);
         setClipUrl(currentClip.current);
@@ -558,16 +694,50 @@ function InterviewPractice() {
         const elapsed = Math.floor((Date.now() - began) / 1000);
         setSeconds(elapsed);
         if (elapsed >= 90 && rec.state === "recording") rec.stop();
+        // Trailed off mid-sentence and then went quiet: send what was said.
+        if (
+          liveRef.current &&
+          pendingTextRef.current &&
+          !heardSpeech.current &&
+          elapsed >= 8 &&
+          rec.state === "recording"
+        )
+          rec.stop();
       }, 250);
     } catch {
-      if (mounted.current)
+      // Without a microphone, hands-free cannot work. Switch to typing and stop retrying.
+      liveRef.current = false;
+      if (mounted.current) {
+        setLive(false);
         setError(
-          "Microphone unavailable or permission denied. Type your answer below, or allow microphone access and try again.",
+          "Microphone unavailable or permission denied. Type your answer below, or allow microphone access and turn on Hands-free again.",
         );
+      }
     } finally {
+      starting.current = false;
       if (mounted.current) setBusy("");
     }
   }
+  // Hands-free loop: whenever the interviewer has finished and nothing is pending, start listening.
+  useEffect(() => {
+    if (
+      !live ||
+      !session ||
+      session.questionsComplete ||
+      busy ||
+      ending ||
+      recording ||
+      result ||
+      remaining === 0 ||
+      voice === "loading" ||
+      voice === "speaking" ||
+      starting.current
+    )
+      return;
+    starting.current = true;
+    void startRecording();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, session, busy, ending, recording, result, remaining, voice]);
   const validResume =
     resumeMode === "saved"
       ? !!resumeId
@@ -667,6 +837,34 @@ function InterviewPractice() {
                 </select>
               </label>
             </div>
+            <fieldset className="iv-level">
+              <legend className="iv-label">Grading level</legend>
+              <div role="radiogroup" aria-label="Grading level">
+                {LEVELS.map((id) => (
+                  <label
+                    key={id}
+                    className={level === id ? "is-active" : ""}
+                    data-level={id}
+                  >
+                    <input
+                      type="radio"
+                      name="iv-level"
+                      value={id}
+                      checked={level === id}
+                      onChange={() => setLevel(id)}
+                    />
+                    <strong>{LEVEL_CONFIG[id].label}</strong>
+                    <small>{LEVEL_CONFIG[id].tagline}</small>
+                    <em>Pass mark {LEVEL_CONFIG[id].bar}/100</em>
+                  </label>
+                ))}
+              </div>
+              <small>
+                The level sets how hard the questions are, how strictly answers
+                are graded, and the pace, filler and pause limits for fluency.
+                You can regrade the same answers at another level afterwards.
+              </small>
+            </fieldset>
             <label className="iv-duration-label">
               Interview duration
               <select
@@ -781,6 +979,11 @@ function InterviewPractice() {
                 I understand this is an AI interviewer. My resume, submitted
                 answers and recorded audio answers are processed by TopFit and
                 OpenAI to run this practice. My camera video stays on my device.
+                In hands-free mode the microphone stays on during the call so
+                Morgan can tell when you finish each answer; nothing is recorded
+                between questions. Speaking pace, filler words and pauses are
+                measured from your audio recording in your browser; only the
+                transcript and these numbers are sent.
               </span>
             </label>
             {error && (
@@ -976,21 +1179,65 @@ function InterviewPractice() {
                 : "Take your time. Your next question will build on what you share."}
             </p>
           </section>
+          {live && !session.questionsComplete && !ending && (
+            <div
+              className={`iv-live-status iv-live-${
+                busy
+                  ? "busy"
+                  : voice === "speaking" || voice === "loading"
+                    ? "host"
+                    : listen
+              }`}
+              role="status"
+              aria-live="polite"
+            >
+              <i style={{ transform: `scaleX(${0.08 + micLevel * 0.92})` }} />
+              <span>
+                {busy
+                  ? busy
+                  : voice === "speaking" || voice === "loading"
+                    ? "Morgan is speaking"
+                    : !recording
+                      ? "Getting ready to listen"
+                      : listen === "hearing"
+                        ? "Listening to you. Pause when you are done."
+                        : "Your turn. Start speaking whenever you are ready."}
+              </span>
+            </div>
+          )}
           <div className="iv-call-toolbar">
             <div>
               <button
-                className={recording ? "iv-control-active" : ""}
-                disabled={!!busy || ending || session.questionsComplete}
-                onClick={() =>
-                  recording
-                    ? recorder.current?.state === "recording" &&
-                      recorder.current.stop()
-                    : void startRecording()
-                }
+                className={live ? "iv-control-active" : ""}
+                disabled={ending || session.questionsComplete}
+                aria-pressed={live}
+                onClick={() => {
+                  const next = !live;
+                  liveRef.current = next;
+                  setLive(next);
+                  // Switching off mid-answer: finish the recording and let the person review it.
+                  if (!next && recorder.current?.state === "recording")
+                    recorder.current.stop();
+                }}
               >
-                {recording ? <Square size={19} /> : <Mic size={19} />}
-                <span>{recording ? "Stop recording" : "Microphone"}</span>
+                {live ? <Mic size={19} /> : <MicOff size={19} />}
+                <span>{live ? "Hands-free on" : "Hands-free off"}</span>
               </button>
+              {!live && (
+                <button
+                  className={recording ? "iv-control-active" : ""}
+                  disabled={!!busy || ending || session.questionsComplete}
+                  onClick={() =>
+                    recording
+                      ? recorder.current?.state === "recording" &&
+                        recorder.current.stop()
+                      : void startRecording()
+                  }
+                >
+                  {recording ? <Square size={19} /> : <Mic size={19} />}
+                  <span>{recording ? "Stop recording" : "Record"}</span>
+                </button>
+              )}
               <button
                 disabled={cameraBusy || !!busy || ending}
                 onClick={toggleCamera}
@@ -1101,7 +1348,17 @@ function InterviewPractice() {
             !!session.questionsComplete ||
             remaining === 0
           }
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            // A heavily rewritten transcript no longer matches the recording, so drop its delivery numbers.
+            const base = transcriptWords.current;
+            if (
+              audioStats.current &&
+              base &&
+              Math.abs(wordsOf(e.target.value).length - base) / base > 0.25
+            )
+              audioStats.current = null;
+          }}
           placeholder="Start recording, or type your answer here. Describe what you did, why you chose that approach, and what happened."
         />
         {clipUrl && (

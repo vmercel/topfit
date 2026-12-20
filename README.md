@@ -72,3 +72,21 @@ Open `/app/interview` after signing in. Select a saved resume, paste text, or up
 - Required existing environment variable: `OPENAI_API_KEY`. Optional: `INTERVIEW_MODEL` (defaults to existing `OPENAI_MODEL`, then `gpt-4o`), `INTERVIEW_TTS_MODEL` (`gpt-4o-mini-tts`), `INTERVIEW_TRANSCRIPTION_MODEL` (`gpt-4o-mini-transcribe`), and `INTERVIEW_SESSION_SECRET` (otherwise server-side signing uses the OpenAI key). The speech and transcription models must be enabled for the project. No provider key is exposed to the browser.
 
 `npm run test:interview` runs the real routes and state/scoring code with mocked external auth, storage and model I/O. It covers signed-out and cross-origin rejection, resume ownership, tampered/expired sessions, adaptive follow-ups, turn limits, skipped/partial grades, score computation, verified evidence quotes, speech/transcription contracts and sanitized provider failures. `npm run lint:interview` and these tests run in GitHub Actions alongside the coding checks and production build.
+
+## Video interview feedback and grading levels
+
+The interview room (`/app/interview`) grades every round at a level the candidate chooses: **Normal**, **Medium** or **Advanced**. The level changes the question difficulty, the follow-up style, the grader's calibration, the weight of each dimension, the pass mark (60, 70, 80) and the fluency limits. All of it lives in `src/lib/interview/levels.ts`. After the round the debrief can regrade the same answers at another level (`POST /api/interview/regrade`, valid for 2 hours after the interview).
+
+Each answer is rated 0 to 5 on seven dimensions:
+
+- Content and accuracy: relevance, accuracy, depth and reasoning, evidence and ownership (AI, from the transcript).
+- Communication: fact organization and articulation (AI, from the transcript).
+- Fluency: calculated by code, not guessed by the model. The browser measures pauses and speaking time from the recording (`analyzeAudio`), and the server recomputes words per minute, filler words and repeated words from the transcript. Typed answers and answers under about 20 words or 10 seconds are not scored for fluency and are left out of the average instead of counting as zero.
+
+The report shows, for every question: the question, the candidate's answer, a model answer with its key elements highlighted and a checklist of which elements the candidate covered, scores for every dimension, what worked, what to improve, communication notes, and the measured delivery (pace, fillers, pauses, repeats). It can be copied or printed to PDF.
+
+Model answers use only facts from the resume or the candidate's own answer plus correct general knowledge, with bracketed placeholders such as `[the result you observed]` where a real fact is missing. Camera video and body language are not graded; the video never leaves the device.
+
+### Hands-free live conversation
+
+The room is a continuous conversation. After Morgan finishes a question the microphone opens by itself, `Endpointer` (`src/lib/interview/live.ts`) learns the room noise and detects when you start and stop speaking, and about 1.5 seconds after your last word the answer is transcribed and sent, with no mic or send clicks. If the transcript ends mid-sentence ("and", "because", a trailing comma) it keeps listening and joins the next part, up to twice; quiet after that sends what was said. Coughs, breaths and steady background noise are ignored. The pauses between parts count toward the fluency score. Hands-free can be turned off in the toolbar to fall back to manual record, review and send, and it switches itself off if microphone access is denied. Not yet supported: interrupting Morgan mid-question (barge-in); the mic stays closed while Morgan speaks to avoid echo.

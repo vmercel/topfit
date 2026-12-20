@@ -5,6 +5,7 @@ import { newSession, viewSession } from "@/lib/interview/session";
 import { extractResumeText, clampText } from "@/lib/parse";
 import { supabaseAdmin } from "@/lib/supabase";
 import { STAGES } from "@/lib/types";
+import { LEVELS, parseLevel } from "@/lib/interview/levels";
 
 export const maxDuration = 90;
 export async function POST(req: NextRequest) {
@@ -18,6 +19,10 @@ export async function POST(req: NextRequest) {
     const job = clampText(String(form.get("job") || ""), 14000);
     const stage = String(form.get("stage") || "technical");
     const count = Number(form.get("count") || 3);
+    const levelInput = String(form.get("level") || "normal");
+    if (!(LEVELS as readonly string[]).includes(levelInput))
+      throw new Error("Choose a grading level: normal, medium or advanced.");
+    const level = parseLevel(levelInput);
     const duration = Number(form.get("durationMinutes") || 10);
     if (![5, 10, 20, 30].includes(duration))
       throw new Error("Choose a duration of 5, 10, 20 or 30 minutes.");
@@ -56,7 +61,15 @@ export async function POST(req: NextRequest) {
       throw new Error(
         "Paste or upload a resume with at least 200 characters of readable text.",
       );
-    const plan = await createPlan(resume, role, job, stage, count, req.signal);
+    const plan = await createPlan(
+      resume,
+      role,
+      job,
+      stage,
+      count,
+      req.signal,
+      level,
+    );
     return NextResponse.json(
       viewSession(
         newSession({
@@ -65,6 +78,7 @@ export async function POST(req: NextRequest) {
           role,
           job,
           stage,
+          level,
           plan,
           endsAt: Date.now() + duration * 60 * 1000,
         }),

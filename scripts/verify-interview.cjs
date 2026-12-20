@@ -75,15 +75,23 @@ class MockOpenAI {
               evaluations: input.turns.map((turn, turnIndex) => ({
                 turnIndex,
                 relevance: 4,
+                accuracy: 4,
                 depth: 3,
                 evidence: 4,
-                clarity: 3,
+                organization: 3,
+                articulation: 3,
                 strength: "A specific action",
                 improve: "State an outcome",
+                communicationNote: "Lead with the point.",
                 evidenceQuote: turn.answer.slice(0, 12),
-                betterOutline: [
-                  "Frame the problem",
-                  "Explain your action and result",
+                keyElements: [
+                  { label: "Situation", covered: true, note: "Stated." },
+                  { label: "Result", covered: false, note: "Missing." },
+                ],
+                sampleAnswer: [
+                  { text: "In my pipeline project, ", element: "Situation" },
+                  { text: "I changed the approach and ", element: "" },
+                  { text: "[the result you observed].", element: "Result" },
                 ],
               })),
             };
@@ -142,13 +150,29 @@ const {
   readSession,
   newSession,
 } = require("../src/lib/interview/session.ts");
-const { recordAnswer, buildReport } = require("../src/lib/interview/engine.ts");
+const {
+  recordAnswer,
+  buildReport,
+  weightedScore,
+} = require("../src/lib/interview/engine.ts");
+const {
+  deliveryMetrics,
+  scoreFluency,
+  statsFromFrames,
+  textMetrics,
+} = require("../src/lib/interview/delivery.ts");
+const {
+  Endpointer,
+  looksIncomplete,
+  mergeAudio,
+} = require("../src/lib/interview/live.ts");
+const { LEVELS, LEVEL_CONFIG } = require("../src/lib/interview/levels.ts");
 const {
   FeedbackSchema,
   SessionSchema,
 } = require("../src/lib/interview/contracts.ts");
 const routes = Object.fromEntries(
-  ["start", "turn", "speech", "transcribe"].map((name) => [
+  ["start", "turn", "speech", "transcribe", "regrade"].map((name) => [
     name,
     require(`../src/app/api/interview/${name}/route.ts`),
   ]),
@@ -359,7 +383,7 @@ function startForm() {
   );
   check(
     final.body.report.score,
-    53,
+    53, // three answers at 70/100 (Normal weights, fluency not measured) and one skipped answer at 0
     "Overall score is computed from rubric, not invented by the model",
   );
   const partial = await post("turn", {
@@ -377,13 +401,23 @@ function startForm() {
       {
         turnIndex: 0,
         relevance: 5,
+        accuracy: 5,
         depth: 5,
         evidence: 5,
-        clarity: 5,
+        organization: 5,
+        articulation: 5,
         strength: "Strength",
         improve: "Improve",
+        communicationNote: "Note",
         evidenceQuote: "invented quote",
-        betterOutline: ["One", "Two"],
+        keyElements: [
+          { label: "A", covered: true, note: "n" },
+          { label: "B", covered: false, note: "n" },
+        ],
+        sampleAnswer: [
+          { text: "One ", element: "A" },
+          { text: "two.", element: "" },
+        ],
       },
     ],
   });
@@ -426,6 +460,282 @@ function startForm() {
     new File([new Uint8Array(200)], "image.png", { type: "image/png" }),
   );
   check((await post("transcribe", wrongAudio)).status, 400);
+  // ---- Grading levels, measured delivery and regrade ----
+  const lvlForm = startForm();
+  lvlForm.set("level", "advanced");
+  const adv = await post("start", lvlForm);
+  check(adv.status, 200);
+  check(adv.body.level, "advanced", "Chosen level is stored in the session");
+  check(readSession(adv.body.token, user.id).level, "advanced");
+  check(
+    captured.at(-1).messages[0].content.includes("demanding questions"),
+    true,
+    "Advanced level changes how questions are planned",
+  );
+  const badLevel = startForm();
+  badLevel.set("level", "expert");
+  check((await post("start", badLevel)).status, 400);
+  check(start.body.level, "normal", "Level defaults to normal");
+  // Audio details are validated and stored; text metrics are not accepted from the client.
+  const spoken =
+    "So um the problem was that the nightly job was slow, and uh I I profiled it and found a bad join. I rewrote the join, added an index, and the run dropped from two hours to forty minutes, which let the team ship on time. Basically we kept a rollback plan ready.";
+  const audio = {
+    durationSec: 24,
+    speakingSec: 19,
+    pauseCount: 3,
+    longPauseCount: 2,
+    longestPauseSec: 2.1,
+  };
+  check(
+    (
+      await post("turn", {
+        token: adv.body.token,
+        action: "answer",
+        answer: spoken,
+        audio: { durationSec: -5 },
+      })
+    ).status,
+    400,
+    "Malformed audio details are rejected",
+  );
+  const spokenTurn = await post("turn", {
+    token: adv.body.token,
+    action: "answer",
+    answer: spoken,
+    audio,
+  });
+  check(spokenTurn.status, 200);
+  check(
+    readSession(spokenTurn.body.token, user.id).turns[0].audio.durationSec,
+    24,
+  );
+  const spokenFinish = await post("turn", {
+    token: spokenTurn.body.token,
+    action: "finish",
+  });
+  const rep0 = spokenFinish.body.report;
+  check(rep0.level, "advanced");
+  check(rep0.bar, 80);
+  check(
+    typeof rep0.evaluations[0].fluency,
+    "number",
+    "Spoken answers get a fluency score",
+  );
+  check(
+    rep0.evaluations[0].delivery.fillerCount >= 3,
+    true,
+    "Fillers counted on the server",
+  );
+  check(rep0.evaluations[0].keyElements.length, 2);
+  check(
+    rep0.evaluations[0].sampleAnswer.map((x) => x.text).join("").length > 20,
+    true,
+  );
+  check(typeof spokenFinish.body.regradeToken, "string");
+  const regraded = await post("regrade", {
+    token: spokenFinish.body.regradeToken,
+    level: "normal",
+  });
+  check(regraded.status, 200);
+  check(regraded.body.report.level, "normal");
+  check(
+    regraded.body.report.score > rep0.score,
+    true,
+    "Same answers score higher at Normal than at Advanced",
+  );
+  check(
+    (
+      await post("regrade", {
+        token: spokenFinish.body.regradeToken,
+        level: "x",
+      })
+    ).status,
+    400,
+  );
+  check((await post("regrade", { token: "bad", level: "normal" })).status, 400);
+  check(
+    captured.at(-1).messages[0].content.includes("NORMAL level calibration"),
+    true,
+    "Regrade sends the requested level's calibration to the grader",
+  );
+  const mm = JSON.parse(captured.at(-1).messages[1].content).turns[0];
+  check(mm.spoken, true);
+  check(mm.measuredDelivery.words > 30, true);
+  // Typed answers: fluency is not measured and does not drag the score down.
+  const typedSession = recordAnswer(
+    session,
+    "I measured the change with a benchmark and documented the result.",
+  );
+  const typedRep = buildReport(typedSession, assessment, false, "medium");
+  check(typedRep.evaluations[0].fluency, null);
+  check(typedRep.dimensions.find((d) => d.name === "fluency").score, null);
+  // Fluency scoring is deterministic and tunable by level.
+  const m = deliveryMetrics(spoken, audio);
+  const f = {};
+  for (const l of LEVELS) f[l] = scoreFluency(m, l).score;
+  check(
+    f.normal >= f.medium && f.medium >= f.advanced,
+    true,
+    "Stricter levels never score fluency higher",
+  );
+  check(
+    f.normal > f.advanced,
+    true,
+    "Levels change the fluency verdict for the same recording",
+  );
+  check(
+    scoreFluency(m, "medium").score,
+    f.medium,
+    "Fluency scoring is repeatable",
+  );
+  const clean = deliveryMetrics(
+    "I led the migration. We moved the nightly batch to incremental loads, which cut the run time and let the team ship each morning. I wrote the validation checks and the rollback steps.",
+    {
+      durationSec: 11,
+      speakingSec: 10,
+      pauseCount: 0,
+      longPauseCount: 0,
+      longestPauseSec: 0,
+    },
+  );
+  check(
+    scoreFluency(clean, "advanced").score >= 4,
+    true,
+    "A clean answer scores well even at Advanced",
+  );
+  check(
+    scoreFluency(
+      deliveryMetrics("Short.", {
+        durationSec: 3,
+        speakingSec: 2,
+        pauseCount: 0,
+        longPauseCount: 0,
+        longestPauseSec: 0,
+      }),
+      "normal",
+    ).score,
+    null,
+    "Too little speech is not scored",
+  );
+  check(textMetrics("um um so uh like the the plan").fillerCount >= 3, true);
+  check(textMetrics("the the plan").repeatCount, 1);
+  check(
+    textMetrics("and uh I I profiled it").repeatCount,
+    1,
+    "Repeated I counts as a restart",
+  );
+  // Pause statistics from frame energies: 1 s speech, 2 s silence, 1 s speech.
+  const frames = [
+    ...Array(20).fill(0.1),
+    ...Array(40).fill(0.001),
+    ...Array(20).fill(0.1),
+  ];
+  const ps = statsFromFrames(frames, 0.05);
+  check(ps.longPauseCount, 1);
+  check(ps.longestPauseSec, 2);
+  check(Math.round(ps.speakingSec), 2);
+  // Level weights favour different dimensions; scores stay within 0-100.
+  const flat = {
+    relevance: 5,
+    accuracy: 3,
+    depth: 3,
+    evidence: 3,
+    organization: 5,
+    articulation: 5,
+    fluency: null,
+  };
+  check(weightedScore(flat, "normal") > weightedScore(flat, "advanced"), true);
+  check(
+    LEVELS.every((l) => LEVEL_CONFIG[l].bar > 0 && LEVEL_CONFIG[l].bar <= 100),
+    true,
+  );
+  // ---- Hands-free end-of-speech detection ----
+  const run = (plan) => {
+    const ep = new Endpointer();
+    let t = 0;
+    for (const [ms, rms] of plan) {
+      for (let i = 0; i < ms / 50; i++) {
+        t += 50;
+        if (ep.update(rms, t) === "ended") return { ended: true, at: t };
+      }
+    }
+    return { ended: false, at: t, heard: ep.heardSpeech };
+  };
+  // 0.6 s room noise, 4 s speech with a 0.8 s thinking pause, then silence.
+  const talk = run([
+    [600, 0.003],
+    [2000, 0.08],
+    [800, 0.003],
+    [2000, 0.08],
+    [3000, 0.003],
+  ]);
+  check(talk.ended, true, "Detects the end of an answer");
+  check(
+    talk.at > 5400 && talk.at < 7600,
+    true,
+    "Ends about 1.5 s after the last word, not during a short pause",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [800, 0.003],
+      [800, 0.08],
+      [1000, 0.003],
+    ]).ended,
+    false,
+    "Short pause mid-answer does not end it",
+  );
+  check(
+    run([
+      [600, 0.02],
+      [20000, 0.02],
+    ]).heard,
+    false,
+    "Steady background noise is not speech",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [200, 0.08],
+      [4000, 0.003],
+    ]).ended,
+    false,
+    "A cough or click shorter than the minimum is ignored",
+  );
+  check(
+    run([
+      [600, 0.003],
+      [30000, 0.003],
+    ]).ended,
+    false,
+    "Silence alone never ends the turn",
+  );
+  check(looksIncomplete("I built the pipeline and"), true);
+  check(looksIncomplete("We chose Kafka because,"), true);
+  check(looksIncomplete("I reduced the run time by half."), false);
+  check(looksIncomplete("So that was the result"), false);
+  const merged = mergeAudio(
+    {
+      durationSec: 10,
+      speakingSec: 8,
+      pauseCount: 1,
+      longPauseCount: 0,
+      longestPauseSec: 0.9,
+    },
+    {
+      durationSec: 6,
+      speakingSec: 5,
+      pauseCount: 0,
+      longPauseCount: 0,
+      longestPauseSec: 0,
+    },
+  );
+  check(
+    merged.longPauseCount,
+    1,
+    "A pause between two segments counts as a long pause",
+  );
+  check(merged.durationSec, 17.5);
   unavailable = true;
   const failure = await post("start", startForm());
   check(failure.status, 502);

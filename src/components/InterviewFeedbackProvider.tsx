@@ -3,6 +3,7 @@ import { createContext, useContext, useState } from "react";
 import type { InterviewReport } from "@/lib/interview/contracts";
 type Result = {
   report: InterviewReport;
+  regradeToken?: string | null;
   role: string;
   reason: "time" | "manual" | "completed";
   elapsed: number;
