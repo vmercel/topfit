@@ -65,6 +65,7 @@ export function viewSession(session: InterviewSession): InterviewView {
   SessionSchema.parse(session);
   return {
     token: signSession(session),
+    level: session.level,
     endsAt: session.endsAt,
     questionsComplete: session.questionsComplete,
     question: session.current,
