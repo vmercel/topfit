@@ -6,7 +6,8 @@ import {
 } from "@/lib/interview/http";
 import { chooseFollowup, evaluateInterview } from "@/lib/interview/ai";
 import { recordAnswer, nextMain, emptyReport } from "@/lib/interview/engine";
-import { viewSession } from "@/lib/interview/session";
+import { viewSession, signSession } from "@/lib/interview/session";
+import { AudioSchema } from "@/lib/interview/contracts";
 export const maxDuration = 120;
 export async function POST(req: NextRequest) {
   const auth = await interviewUser(req);
@@ -27,9 +28,16 @@ export async function POST(req: NextRequest) {
       throw new Error(
         "All questions are complete. End the interview to see feedback.",
       );
+    // Audio numbers are optional (typed answers have none). Reject malformed ones, never trust them blindly.
+    let audio;
+    if (body.audio != null) {
+      const parsed = AudioSchema.safeParse(body.audio);
+      if (!parsed.success) throw new Error("Invalid interview audio details.");
+      audio = parsed.data;
+    }
     const updated =
       answer && !session.questionsComplete
-        ? recordAnswer(session, answer)
+        ? recordAnswer(session, answer, audio)
         : session;
     if (finishing) {
       return NextResponse.json(
@@ -41,6 +49,13 @@ export async function POST(req: NextRequest) {
                 req.signal,
               )
             : emptyReport(session),
+          // Lets the debrief regrade the same answers at another level for the next 2 hours.
+          regradeToken: updated.turns.length
+            ? signSession({
+                ...updated,
+                expires: Date.now() + 2 * 60 * 60 * 1000,
+              })
+            : null,
         },
         { headers: { "Cache-Control": "no-store" } },
       );
